@@ -87,11 +87,65 @@ function InstallRedis {
 function UninstallRedis {
     EnsureAdmin
     Write-Host "Uninstalling Redis..." -ForegroundColor Yellow
-    Stop-Service -Name "Redis" -ErrorAction SilentlyContinue
-    & "C:\Redis\redis-server.exe" --service-uninstall | Out-Null
-    if (Test-Path "C:\Redis") {
-        Remove-Item "C:\Redis" -Recurse -Force
+
+    # Try stopping known Redis services
+    $possibleServiceNames = @('Redis','redis','RedisServer')
+    foreach ($name in $possibleServiceNames) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($svc) {
+            if ($svc.Status -ne 'Stopped') {
+                try { Stop-Service -Name $name -Force -ErrorAction Stop } catch { }
+            }
+        }
     }
+
+    $exePath = "C:\Redis\redis-server.exe"
+    if (Test-Path $exePath) {
+        try {
+            # Attempt to uninstall the Windows service via the redis-server executable
+            & $exePath --service-uninstall 2>$null
+        } catch { }
+    }
+
+    # Ensure no running redis-server processes are locking files
+    try {
+        $procs = Get-Process -Name 'redis-server' -ErrorAction SilentlyContinue
+        if ($procs) {
+            foreach ($p in $procs) {
+                try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
+            }
+        }
+    } catch { }
+
+    try { Start-Process -FilePath 'taskkill.exe' -ArgumentList '/IM','redis-server.exe','/F' -NoNewWindow -Wait -ErrorAction SilentlyContinue } catch { }
+
+    if (Test-Path 'C:\Redis') {
+        try {
+            Remove-Item 'C:\Redis' -Recurse -Force -ErrorAction Stop
+        } catch [System.UnauthorizedAccessException] {
+            Write-Host "Permission denied when removing files. Attempting to take ownership and grant rights..." -ForegroundColor Yellow
+
+            if (Test-Path $exePath) {
+                try { Start-Process -FilePath 'takeown.exe' -ArgumentList '/F', $exePath -Wait -NoNewWindow -ErrorAction SilentlyContinue } catch { }
+                try { Start-Process -FilePath 'icacls.exe' -ArgumentList $exePath, '/grant', "$($env:USERNAME):F", '/C' -Wait -NoNewWindow -ErrorAction SilentlyContinue } catch { }
+            }
+
+            try { Start-Process -FilePath 'takeown.exe' -ArgumentList '/F', 'C:\Redis', '/R', '/D', 'Y' -Wait -NoNewWindow -ErrorAction SilentlyContinue } catch { }
+            try { Start-Process -FilePath 'icacls.exe' -ArgumentList 'C:\Redis', '/grant', "$($env:USERNAME):(OI)(CI)F", '/T', '/C' -Wait -NoNewWindow -ErrorAction SilentlyContinue } catch { }
+
+            try {
+                Remove-Item 'C:\Redis' -Recurse -Force -ErrorAction Stop
+            } catch {
+                Write-Host "Failed to remove C:\Redis after adjusting permissions: $($_.Exception.Message)" -ForegroundColor Red
+                Write-Host "If the folder is still in use, try rebooting or removing the folder manually." -ForegroundColor Yellow
+                return
+            }
+        } catch {
+            Write-Host "Failed to remove C:\Redis: $($_.Exception.Message)" -ForegroundColor Red
+            return
+        }
+    }
+
     Write-Host "Redis uninstalled successfully!" -ForegroundColor Green
 }
 
